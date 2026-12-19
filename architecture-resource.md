@@ -7,6 +7,8 @@ RSV 架构中 **Resource** 层的完整设计哲学、识别方法、拆分粒�
 
 ---
 
+> **适用范围**　本文说明项目已选用 Resource 的加载路径。采用带类型方法的 Ability 时，尤其是多操作的存储和 SDK 接口，直接按项目协议接入并替换 mock，无需包装成统一的 `ExtraData` / `Response`。生命周期事件经统一入口分发。先按项目方案确定接入方式，再读下文。
+
 ## 一、Resource 是什么
 
 ### 核心定义
@@ -31,16 +33,12 @@ RSV 架构中 **Resource** 层的完整设计哲学、识别方法、拆分粒�
 ### 识别判定
 
 ```
-这个数据/能力是异步获取的吗？
-├─ 是 → 优先定义成 Resource（几乎无例外）
-└─ 否 → 它来自内存之外吗（文件/系统/设备）？
-    ├─ 是 → 也可以定义成 Resource（同步资源）
-    └─ 否 → 纯内存计算，不是 Resource
+这个接口可以用一组输入和一种响应表达吗？
+├─ 否 → 多操作依赖优先按职责定义 Ability
+└─ 是 → 项目采用 Resource，且数据来自内存之外吗？
+    ├─ 是 → 按需选择 openOnce 或 open
+    └─ 否 → 保留项目约定，纯内存计算无需 Loader
 ```
-
-**口诀：凡是异步的，先想能不能定义成 Resource。**
-
-一个 App 定义**几十到上百个 `ResourceCategory` 是正常的**，不要吝啬。
 
 ### 不是 Resource 的东西
 
@@ -50,14 +48,14 @@ RSV 架构中 **Resource** 层的完整设计哲学、识别方法、拆分粒�
 
 ---
 
-## 二、分层职责：State 向下只对接 Resource
+## 二、采用 Resource 的加载路径
 
 **这是 Resource 层最重要的约定。**
 
 ```
 View ──→ State ──→ Resource ──→ ResourceCenter ──→ ResourceLoader ──→ 外部世界
                      ↑
-              State 向下的唯一出口
+              此加载路径的入口
 ```
 
 State 需要外部数据时，**不直接调 Service / SDK / URLSession**，而是 `open` 一个 Resource：
@@ -84,7 +82,7 @@ case .loadUser:
     }
 ```
 
-**收益**：State 的所有外部依赖都变成「声明一个 Resource」，实现细节完全隔离在 Loader 里。
+在这条路径上，State 通过资源声明取数，加载细节隔离在 Loader 内。
 
 > 尽量让 State 里所有 `LoadableResource` 都通过统一入口取数据，不要一半走 Resource 一半直连 Service。
 
@@ -365,7 +363,7 @@ func load() {
 }
 ```
 
-**测试时用另一个 mock Loader 覆盖注册即可**，测试是独立流程，不会触发 Ability 的 `load`，互不影响。
+测试时在被测进程内注册 mock Loader。先核实宿主是否执行 Ability 的 `load`，确保首次加载就使用 mock，并且之后不会被真实 Loader 覆盖。
 
 `registerLoader` 会把 `Loader.categories` 里的所有 Category 都指向该 Loader。
 
@@ -438,9 +436,9 @@ struct LocationStateTests {
 | 场景 | 期望 |
 |------|------|
 | **正常运行** | 一个 Category 只应有一个 Loader。`duplicateRegistration` 事件是**告警信号** — 说明注册重复了，可能有两个 Loader 抢同一个资源，需要排查 |
-| **单元测试** | 走的是独立流程，覆盖注册 mock 是**正常操作**，忽略该事件即可 |
+| **单元测试** | 确认是预期的 mock 替换后，再判断重复注册事件是否正常 |
 
-> 换句话说：防重入检查是为了**保护正常运行时**不出现两个 Loader 争抢同一资源，不是为了阻止测试替换。测试和运行是两条独立流程，各自注册各自的 Loader。
+`ResourceCenter.shared` 由进程内的用例共享。对修改同一 Category 的测试做好隔离，按测试基建恢复注册或重置夹具。XCUITest 需让被测 App 通过测试启动入口选择 mock，仅在测试进程注册不会改变 App 内的 Loader。
 
 ---
 
@@ -477,7 +475,7 @@ struct LocationStateTests {
 | **Ability** | **通用能力的实现** | 任何代码 | `NetworkAbility`（怎么发 HTTP）、`LatestResourceAbility`、`SafeStorage`、`Message` |
 | **Resource** | **一次具体的数据加载** | 主要是 State | `UserResource`（拉哪个用户的信息） |
 
-**层次关系**：Resource 在上，Ability 在下。
+**在采用 Resource 的加载路径中**，Loader 可调用底层 Ability。
 
 ```
 State ──→ UserResource ──→ UserLoader ──→ Ability.http.request(...) ──→ 网络
@@ -485,10 +483,10 @@ State ──→ UserResource ──→ UserLoader ──→ Ability.http.request
 ```
 
 - **Loader 内部可以用 Ability** — `NetworkLoader` 用 `Ability.http` 发请求，这样网络驱动本身也可替换
-- **不要混用** — State 不应该直接调 `Ability.http`，而应该 open 一个 Resource；Ability 是 Loader 的实现细节
+- **不要绕过已有 Loader** — 该例中由 Loader 调用底层 `Ability.http`。若项目已通过有类型方法的业务 Ability 隔离外部依赖，沿用其接口
 
 MJ 业务模块（`MJWebInterface` / `MJLatestResource` / `MJDevice` / `MJStoreKit` 等）都属于 **R 层范畴的能力提供方**。
-在 State 里用它们时，建议包一层 Resource：
+下例展示在已有 Resource 加载路径中，如何把请求留在 Loader 内。
 
 ```swift
 // ❌ State 直连 MJWebInterface
@@ -513,7 +511,7 @@ actor UserLoader: ResourceLoader {
 
 ## 九、实践清单
 
-设计一个功能时，按顺序过：
+对已决定采用 Resource 的功能，逐项检查。
 
 1. **列出所有外部数据/能力获取点** — 凡是异步的都列出来
 2. **每个点定义一个 Category** — 按「返回什么数据」拆，别怕多
@@ -537,7 +535,7 @@ actor UserLoader: ResourceLoader {
 | 裸写 `.custom("xxx")` 字符串 | 拼错无编译期检查，没有自动补全，全局找不到有哪些资源 |
 | Loader 用 class 且内部有可变状态没加锁 | 并发访问数据竞争（用 actor 就没这问题） |
 | 该用 `open` 的用了 `openOnce` | 只拿到第一个值，后续更新收不到（位置、交易监听等） |
-| 只把网络当 Resource | 定位、权限、设备信息、相册这些也应该是 Resource，漏了就退化成到处直连 SDK |
+| 忽略网络以外的依赖 | 定位、权限、相册等也需要通过项目选定的 Ability 或 Resource 隔离 SDK |
 
 ---
 

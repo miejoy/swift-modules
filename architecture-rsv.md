@@ -2,17 +2,15 @@
 
 RSV (Resource-State-View) 架构模式的应用实现方案，展示如何使用 swift-modules 框架构建完整业务应用。
 
-> 最后验证：2026-08-13（已对齐源码）
+> 绑定与同进程观察见 `api-rsv.md`，独立窗口和场景绑定见 `api-ui-routing.md`。
 
 ## RSV 架构核心概念
 
 **Resource-State-View** 是 MieJoy 框架推荐的架构模式：
 
-- **Resource**：资源层，**任何可以从非内存位置加载的东西**（文件、网络、定位、权限、设备信息…）都定义为资源，通过 `LoadableResource` 协议声明，由 `ResourceCenter` 统一路由到 `ResourceLoader` 加载
-- **State**：数据层，定义状态结构和 Action，使用 DataFlow 管理。**State 向下只对接 Resource，不直连 Service/SDK**
-- **View**：SwiftUI 视图，纯粹的 UI 渲染，通过 `@SharedState` 订阅状态
-
-> **Resource 层的完整设计指南见 `architecture-resource.md`** — 包含资源识别判定、Category/Loader 多对一拆分、actor 单例写法、mock 测试与实现替换。本文档第三部分只做速查。
+- **Resource** 声明外部数据的加载方式。本篇的加载示例使用 `LoadableResource`，详见 `architecture-resource.md`。项目已选用 Ability 时按有类型的方法接入多操作依赖，不强行合并成一组 `ExtraData` / `Response`。
+- **State** 管理业务数据、规则、操作和结果，不依赖具体页面、场景生命周期或窗口，也不直连 Service / SDK。
+- **View** 通过 `@SharedState` 订阅所需状态，按作用域区分共享展示与页面私有交互，见 2.3。
 
 ### 数据流
 
@@ -22,7 +20,7 @@ User Interaction
 View ──→ Reducer ──→ State 更新 ──→ View 自动刷新
     ↑                    │
     └────────────────────┘
-              @SharedState 自动订阅
+        @SharedState / @ViewState 订阅
 
 异步操作：
 Reducer ──→ 异步任务 ──→ dispatch Action ──→ State 更新
@@ -36,8 +34,8 @@ Resource.open() ──→ ResourceCenter 路由 ──→ ResourceLoader 加载 
 | 层 | 职责 | 框架支持 |
 |------|------|---------|
 | **View** | UI 渲染、用户交互 → 发送 Action | `@SharedState` / `@ViewState` / ViewFlow |
-| **State** | 状态结构定义、Reducer 处理逻辑；**向下只通过 Resource 取外部数据** | DataFlow (`Store` / `Action` / `Reducer`) |
-| **Resource** | 声明式加载一切非内存数据（文件/网络/定位/权限/设备信息…） | `LoadableResource` / `ResourceCenter` / `ResourceLoader` |
+| **State** | 状态结构定义、Reducer 处理逻辑；按项目方案通过 Ability 或 Resource 访问外部数据 | DataFlow (`Store` / `Action` / `Reducer`) |
+| **Resource** | 声明式加载非内存数据（文件/网络/定位/权限/设备信息…） | `LoadableResource` / `ResourceCenter` / `ResourceLoader` |
 
 ---
 
@@ -50,7 +48,6 @@ Resource.open() ──→ ResourceCenter 路由 ──→ ResourceLoader 加载 
 ```swift
 // 框架内置定义（无需自己实现）
 public struct AppState: StateContainable, SharableState {
-    public var subStates: [String: StorableState] = [:]
     public typealias UpState = Never
     public init() {}
 }
@@ -60,7 +57,7 @@ public struct AppState: StateContainable, SharableState {
 
 ### 1.2 SharedState - 跨视图共享状态
 
-每个子 State 通过 `typealias UpState = AppState` 声明挂载到根状态。以用户认证状态为例：
+应用级共享状态可挂载到 `AppState`，场景级状态归相应 `SceneState`。以下是使用 Resource 的应用级认证示例。
 
 ```swift
 // States/Auth/AuthState.swift
@@ -81,13 +78,13 @@ struct AuthState: FullSharableState {
     var loginError: AuthError?
     
     static func loadReducers(on store: Store<AuthState>) {
-        store.register { (state, action: AuthAction) in
+        store.registerDefault { state, action in
             switch action {
             case .login(let username, let password):
                 state.isLoggingIn = true
                 state.loginError = nil
                 // 异步任务完成后 dispatch 结果
-                // State 向下只对接 Resource，不直连 Service/SDK
+                // 本例通过 LoginResource 登录
                 Task {
                     do {
                         _ = try await LoginResource().openOnce(with: .init(username, password))
@@ -134,7 +131,7 @@ struct SettingsState: FullSharableState {
     var language: String = "zh-Hans"
     
     static func loadReducers(on store: Store<SettingsState>) {
-        store.register { (state, action: SettingsAction) in
+        store.registerDefault { state, action in
             switch action {
             case .toggleDarkMode:
                 state.isDarkMode.toggle()
@@ -152,10 +149,11 @@ struct SettingsState: FullSharableState {
 
 ```
 StorableState (Sendable)
-├── StateContainable           ← AppState 实现（subStore API：addSubStore/getSubStore/subStateIds）
 └── AttachableState            ← 子 State 实现（需指定 UpState: StateContainable，defaultStateId）
     └── SharableState          ← 跨视图共享状态（含 InitializableState）
         └── FullSharableState  ← SharableState + ReducerLoadableState + ActionBindable
+
+StateContainable               ← 容器标记协议，由 AppState 等实现，提供子 Store 挂载能力
 
 通配类型（不可实例化 enum，与 Never 对称）：
 Never   ← 用作 UpState 终点（如 AppState.UpState = Never）
@@ -207,36 +205,67 @@ Store<SettingsState>.shared.apply(action: .toggleDarkMode)
 - **`dispatch`** — 异步任务（网络请求、定时器等）完成后将结果以 Action 形式发送回 Store
 - **`apply`** — 在 Reducer 处理某个 Action 的过程中，需要同步触发另一个 Action 时使用
 
-### 2.3 ViewState - 视图私有状态
+### 2.3 按职责区分三类状态
 
-只有该视图使用的短期状态，不与其他视图共享：
+先判断数据归谁，再选择 Store。两个不同的界面可能使用同一份业务数据，但展示和编辑过程各自独立。
+
+| 问题 | 状态与位置 | 应用锁示例 |
+|---|---|---|
+| 关闭所有页面后仍成立的设置、规则和结果是什么？ | `States/` 下的业务 SharedState，应用级用 `Store<S>.shared`，有业务域隔离时沿用项目的域级 Store | 启用配置、凭据校验、取消认证与验证结果 |
+| 当前场景要显示什么？ | `Views/` 下与 View 同目录的界面共享状态。场景级用 `Store<S>.shared(on: sceneId)` | 接收场景事件，决定遮挡、锁屏、恢复和窗口显隐 |
+| 本次打开页面有哪些私有交互？ | 各交互页自己的值类型 `@ViewState`，不放入共享 Store | 设置页的确认步骤和解锁页的错误提示各自独立 |
+
+设置页只需订阅业务状态。解锁页同时读业务与窗口状态，业务校验成功后再通知窗口层。业务状态不反向查找窗口 Store，不决定展示哪个页面。
+
+### 2.4 页面私有状态
+
+表单、选择、弹窗开关、互斥面板和页面步骤都属于页面交互。简单字段用 `struct` 遵循 `StorableViewState`，需要集中处理联动动作时用 `FullStorableViewState`。下例修改筛选词时清空选中项。
 
 ```swift
-struct ListViewState: StorableViewState, InitializableState {
-    var displayMode: DisplayMode = .list
-    var isSelectionMode: Bool = false
-    var selectedIds: Set<String> = []
+struct PickerViewState: FullStorableViewState {
+    enum Event: Action {
+        case filterChanged(String)
+        case select(Int)
+    }
+
+    typealias BindAction = Event
+    var filter = ""
+    var selectedID: Int?
+
+    @MainActor
+    static func loadReducers(on store: Store<Self>) {
+        store.registerDefault { state, event in
+            switch event {
+            case .filterChanged(let value):
+                state.filter = value
+                state.selectedID = nil
+            case .select(let id):
+                state.selectedID = id
+            }
+        }
+    }
 }
 
-struct ListView: View {
-    @SharedState private var dataState: DataState
-    @ViewState private var viewState: ListViewState  // 视图私有状态
-    
+struct PickerPage: View {
+    @ViewState private var viewState = PickerViewState()
+    let ids: [Int]
+
     var body: some View {
         VStack {
-            Picker("Display", selection: $viewState.displayMode) {
-                Text("列表").tag(DisplayMode.list)
-                Text("网格").tag(DisplayMode.grid)
-            }
-            .pickerStyle(.segmented)
-            
-            if viewState.isSelectionMode {
-                Text("已选择 \(viewState.selectedIds.count) 项")
+            TextField("", text: $viewState.bindingDefault(of: \.filter) { .filterChanged($0) })
+            ForEach(ids.filter { viewState.filter.isEmpty || String($0).contains(viewState.filter) }, id: \.self) { id in
+                Button {
+                    $viewState.send(action: .select(id))
+                } label: {
+                    Text(verbatim: String(id)).bold(viewState.selectedID == id)
+                }
             }
         }
     }
 }
 ```
+
+保留原生焦点、瞬时手势、播放器、计时器等机制。不要把整个页面拆成零散 `@State` 或用 `@State var viewState = …` 持有 `@Observable` 类。纯静态展示无需空壳状态，子组件可接收值、Binding 或动作闭包。
 
 ---
 
@@ -244,7 +273,7 @@ struct ListView: View {
 
 > **完整设计指南见 `architecture-resource.md`** — 资源识别判定、Category/Loader 拆分粒度、mock 测试、实现替换。这里只给最小可用骨架。
 
-**一句话原则**：任何可以从非内存位置加载的东西都是资源；**State 向下只对接 Resource**，不直连 Service/SDK。
+以下示例限于采用 Resource 的加载路径。按接口的输入和响应选择一次性或持续加载。
 
 ### 3.1 定义 Category
 
@@ -263,7 +292,7 @@ extension ResourceCategory {
 }
 ```
 
-一个 App 有几十到上百个 Category 是正常的，凡是异步获取的都可以定义成资源。
+按加载内容划分 Category，不以异步与否决定接入方式。
 
 ### 3.2 定义资源
 
@@ -385,13 +414,13 @@ struct DataState: FullSharableState {
     var error: DataError?
     
     static func loadReducers(on store: Store<DataState>) {
-        store.register { (state, action: DataAction) in
+        store.registerDefault { state, action in
             switch action {
             case .loadData:
                 state.isLoading = true
                 state.error = nil
                 // 发起异步任务，完成后 dispatch 结果
-                // 外部数据统一走 Resource，不直连 Service/SDK
+                // 本例使用 Resource，异步完成后发送结果
                 Task {
                     do {
                         let items = try await ItemListResource().openOnce()
@@ -430,7 +459,7 @@ struct DataState: FullSharableState {
 
 **要点**：
 - Reducer 中只发起异步任务，不阻塞等待结果
-- **外部数据统一走 Resource**（`openOnce` / `open`），不直连 Service / SDK / URLSession
+- 通过已有 Ability 或 Resource 取数，不直连 Service / SDK / URLSession
 - 异步完成后用 `dispatch` 发送结果 Action
 - 需要在 Reducer 中链式触发另一个 Action 时用 `apply`
 - Action 的关联值类型必须满足 `Sendable`
@@ -439,14 +468,9 @@ struct DataState: FullSharableState {
 
 ## 五、最佳实践
 
-### 5.1 何时使用 SharedState vs ViewState
+### 5.1 评审状态归属
 
-| 场景 | 使用 | 说明 |
-|------|------|------|
-| 多个视图需要访问 | SharedState | 如登录状态、全局设置 |
-| 单个视图的 UI 临时状态 | ViewState | 如表单输入值、选中模式 |
-| 需要跨模块传递 | SharedState | 如语言选择影响全局 UI |
-| 与业务逻辑相关 | SharedState | 如数据列表、加载状态 |
+按 2.3 逐项核对。场景共享并不等于业务共享。新增一个设置入口时，应能复用同一业务 Store，且无需初始化或操作展示窗口。
 
 ### 5.2 Action 设计原则
 
@@ -491,7 +515,7 @@ case .loadData:
     }
 ```
 
-### 5.4 State 向下只对接 Resource
+### 5.4 采用 Resource 时的加载示例
 
 | State 需要的东西 | ❌ 错误做法 | ✅ 正确做法 |
 |-----------------|-----------|-----------|
@@ -501,7 +525,7 @@ case .loadData:
 | 设备信息 | `UIDevice.current` 直读 | `DeviceInfoResource().openOnce()` |
 | 文件内容 | `FileManager` 直读 | `XxxFileResource().openOnce()` |
 
-> 详见 `architecture-resource.md`。凡是异步的，先想能不能定义成 Resource。
+> 详见 `architecture-resource.md`。多操作依赖的 Ability 设计见 `ability-system.md`。
 
 ---
 

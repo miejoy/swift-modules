@@ -3,7 +3,7 @@
 界面路由框架：导航栈（NavigationFlow）、模态呈现（PresentFlow）、弹窗（AlertFlow）、Toast（ToastFlow）、Window 管理（WindowFlow）。
 
 > 配套文档：`overview.md`（模块索引）、`api-rsv.md`（ViewFlow 路由协议体系）
-> 最后验证：2026-11-05（已对齐源码，present-flow 新增 animation 参数）
+> 2026-12-19 核对了路由注册、结果回传和窗口绑定。具体重载以工程锁定的模块版本为准。
 
 ---
 
@@ -58,7 +58,7 @@ struct MainView: View {
 - **registerPresentOn**：在 `onAppear` 时注册路由到 `PresentCenter`，内部通过 `CallId(function:line)` 去重，重复调用安全
 - **registerPresentedModifier**：为所有 presented 视图追加额外 Modifier（如嵌套 Alert/Navigation），回调参数为 `(content, sceneId, level)`
 - **ToastFlow**：无需 Modifier，`toastManager.show(message:)` 调用后自动通过 WindowFlow 创建窗口显示
-- **WindowFlow**：无需 Modifier，通过 `Store<WindowSceneState>.shared(on:).showViewWithWindowIfNeed()` 直接操作窗口
+- **WindowFlow** 无需 Modifier。先在场景连接时绑定，再让界面窗口 State 的 Store 控制显隐，见下方 WindowFlow 一节
 
 ---
 
@@ -100,7 +100,7 @@ SomeView()
 // 批量注册
 SomeView()
     .registerPushOn { navManager in
-        navManager.registerPushableView(FirstView.self)
+        navManager.registerDefaultPushableView(FirstView.self)
         navManager.registerPushableView(SecondView.self, for: customRoute)
     }
 ```
@@ -115,11 +115,11 @@ navStack?.push(SomeView())
 
 // Push 视图类型 + 数据
 navStack?.push(SomeView.self, initData)
-navStack?.push(SomeView.self)               // VoidInitizableView 无参
+navStack?.push(HelpView.self)               // HelpView 遵循 VoidPushableView
 
 // 从根视图 push
 navStack?.pushOnRoot(SomeView.self, initData)
-navStack?.pushOnRoot(SomeView.self)
+navStack?.pushOnRoot(HelpView.self)
 
 // Pop
 navStack?.pop()              // 弹出 1 个（默认）
@@ -132,10 +132,9 @@ navStack?.remove(with: someRoute)
 
 **结果路由（async/await）:**
 ```swift
-// push 带结果返回的路由
-let result = try await navStack?.push(
-    ResultViewRoute<InitData, ResultData>(), data
-)
+// 使用已在 NavigationFlow 注册的结果路由，示例类型见 api-rsv.md
+guard let navStack else { return }
+let picked = try await navStack.push(ItemPickerView.defaultRoute, items)
 ```
 
 **平台:** iOS 16+, macOS 13+, tvOS 16+, watchOS 9+
@@ -179,7 +178,7 @@ SomeView()
 // 批量注册
 SomeView()
     .registerPresentOn { presentCenter in
-        presentCenter.registerPresentableView(FirstView.self)
+        presentCenter.registerDefaultPresentableView(FirstView.self)
         presentCenter.registerPresentableView(SecondView.self, for: customRoute)
     }
 
@@ -196,40 +195,26 @@ SomeView()
 ```swift
 @Environment(\.presentManager) var presentManager
 
-// Present 视图实例
-presentManager.present(SomeView())
+// 以下为不同入口的独立示例。SettingsView 遵循 VoidPresentableView。
+presentManager.present(SettingsView.self)
+presentManager.present(DetailSheet.self, data)
 
-// Present 视图类型 + 数据
-presentManager.present(SomeView.self, initData)
-presentManager.present(VoidPresentableView.self)  // 无参
-
-// Present 路由
-presentManager.present(ViewRoute<InitData>(), data)
-presentManager.present(ViewRoute<Void>())
-
-// Present 路由数据
+// 按注册时使用的路由呈现，带参路由传对应的 InitData
+presentManager.present(DetailSheet.defaultRoute, data)
+presentManager.present(SettingsView.defaultRoute)
 presentManager.present(routeData)
 
-// 全屏覆盖（iOS/tvOS/watchOS only）
-presentManager.presentFullCover(SomeView.self, initData)
+// 全屏覆盖（iOS/tvOS/watchOS）
+presentManager.presentFullCover(DetailSheet.defaultRoute, data)
 
-// 无动画呈现（animation 参数，默认 true；present/dismiss 均支持）
-presentManager.present(SomeView.self, animation: false)
-presentManager.presentFullCover(SomeView.self, animation: false)
-presentManager.present(ViewRoute<InitData>(), data, animation: false)
+// 禁用本次呈现动画
+presentManager.present(SettingsView.self, animation: false)
+presentManager.presentFullCover(SettingsView.self, animation: false)
+presentManager.present(DetailSheet.defaultRoute, data, animation: false)
 
-// 结果路由（async/await）
-let result = try await presentManager.present(
-    ResultViewRoute<InitData, ResultData>(), data
-)
-let result = try await presentManager.present(
-    ResultViewRoute<Void, ResultData>()  // 无参版本
-)
-
-// 全屏结果路由
-let result = try await presentManager.presentFullCover(
-    ResultViewRoute<InitData, ResultData>(), data
-)
+// 结果路由按需二选一，ConfirmView 的注册和实现见 api-rsv.md
+let ok = try await presentManager.present(ConfirmView.defaultRoute)
+let fullScreenOK = try await presentManager.presentFullCover(ConfirmView.defaultRoute)
 
 // Dismiss
 presentManager.dismissTopView()        // 消失最顶层
@@ -240,7 +225,7 @@ presentManager.dismissToRootView()     // 消失到根
 presentManager.send(action: .dismissTopView(animation: false))
 ```
 
-> **animation 参数说明**：`animation: Bool = true`，`false` 时底层会在真正改变 presenting 状态的那次 `Store.apply` 调用上用 `withTransaction { disablesAnimations = true }` 包裹，从而抑制 sheet/fullScreenCover 的系统过渡动画。公开入口（`PresentManager`/`PresentAction` 的 present/dismiss 系列方法）均已透传该参数。
+> **animation 参数说明**：`animation: Bool = true`，`false` 时底层会在真正改变 presenting 状态的那次 `Store.apply` 调用上用 `withTransaction { disablesAnimations = true }` 包裹，从而抑制 sheet/fullScreenCover 的系统过渡动画。可传给无参视图类型、带参数路由的呈现重载。关闭时通过 `PresentAction` 传入，`presentManager.dismissTopView()` 本身不接收参数。
 
 
 **平台:** iOS 16+, macOS 13+, tvOS 16+, watchOS 9+
@@ -342,9 +327,9 @@ let result = try await alertManager.showAlertForResult(
 **核心类型:**
 - `WindowSceneState` — 场景 Window 管理状态（`FullSceneWithIdSharableState`，维护 `windowId → AppWindow` 映射）
 - `WindowSceneAction` — Window 操作（`.bindWith` / `.showViewWithWindowIfNeed` / `.hideWindowOfViewIfNeed`）
-- `WindowOperableState` — 可操作 Window 的状态协议（ToastState/AlertState 等遵循）
+- `WindowOperableState` — 可操作 Window 的状态协议（如 ToastState）
 - `WindowWithViewOperableState` — 带关联视图类型的 Window 状态协议
-- `WindowSceneInfo` — 平台场景信息（iOS: `windowScene`/`sceneSession`，macOS: `parentWindow`）
+- `WindowSceneInfo` — 平台场景信息（iOS: `windowScene`/`sceneSession`/`connectionOptions`，macOS: `parentWindow`）
 - `WindowHideAnimation` — 消失动画（`.none` / `.fadeOut` / `.slideDown` / `.custom`）
 
 **跨平台类型别名:**
@@ -379,16 +364,77 @@ public protocol WindowWithViewOperableState: WindowOperableState {
 }
 ```
 
-**Store 扩展 API（任何遵循 WindowOperableState 的 State）:**
-```swift
-// 显示 Window（如已存在则取消隐藏）
-store.showWindowIfNeed()
+### iOS 先绑定场景
 
-// 隐藏 Window（如不存在则无操作）
-store.hideWindowIfNeed()
+在 AppDelegate 的 `application(_:configurationForConnecting:options:)` 返回的配置上设置 `delegateClass = SceneDelegate.self`。SceneDelegate 收到真实参数后立即绑定，随后才分发首次展示事件。不要等到 `RootView.onAppear` 再从 `connectedScenes.first` 猜测场景。
+
+```swift
+@MainActor
+final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let sceneId: SceneId = .main  // 单场景示例
+        let info = WindowSceneInfo(
+            windowScene: windowScene,
+            sceneSession: session,
+            connectionOptions: connectionOptions
+        )
+        Store<WindowSceneState>.shared(on: sceneId).apply(action: .bindWith(info))
+        // 此后再向当前场景的窗口状态分发连接事件
+    }
+}
 ```
 
-**直接操作 WindowSceneState:**
+多场景时按项目既有映射选取 `sceneId`，同一场景的绑定、根视图环境、事件转发与窗口 Store 必须一致。Canvas 或无场景测试只渲染内容，不触发真实窗口或依赖它的 Toast。
+
+### 界面层控制独立窗口
+
+窗口 State 和根视图放在同一 `Views/<功能>/` 目录。窗口层接收场景事件、读取业务结果并决定显隐。业务 State 不持有窗口、不反向依赖界面状态。由 WindowFlow 管理创建和销毁，勿另建 `UIWindow`、`UIHostingController`、窗口字典或 `ObservableObject` 单例。
+
+```swift
+struct StatusWindowView: VoidInitializableView {
+    var body: some View { ProgressView() }
+}
+
+struct StatusWindowState: WindowWithViewOperableState, FullSceneWithIdSharableState {
+    enum Event: Action { case started, finished }
+    typealias BindAction = Event
+    typealias WindowView = StatusWindowView
+    let sceneId: SceneId
+    var visible = false
+
+    init(sceneId: SceneId) { self.sceneId = sceneId }
+
+    @MainActor
+    static func loadReducers(on store: Store<Self>) {
+        store.registerDefault { state, event in
+            switch event {
+            case .started: state.visible = true
+            case .finished: state.visible = false
+            }
+        }
+    }
+}
+
+extension Store where State == StatusWindowState {
+    func handle(_ event: StatusWindowState.Event) {
+        apply(action: event)
+        if state.visible {
+            showWindowIfNeed()
+        } else if state.window != nil {
+            hideWindowIfNeed()
+        }
+    }
+}
+```
+
+绑定后用 `Store<StatusWindowState>.shared(on: sceneId).handle(.started)` 驱动，完成、取消或断开时调用 `.handle(.finished)`。已有全屏 Loading 入口时复用它。普通业务全屏路由用 PresentFlow，需跨越当前模态层独立展示时再使用窗口。
+
+**底层 WindowSceneState 接口****直接操作 WindowSceneState:**
 ```swift
 // 通过视图类型显示 Window
 Store<WindowSceneState>.shared(on: sceneId).showViewWithWindowIfNeed(MyView())
@@ -405,13 +451,8 @@ Store<WindowSceneState>.shared(on: sceneId).hideWindowOfViewIfNeed(MyView.self)
 Store<WindowSceneState>.shared(on: sceneId).hideWindowOfViewIfNeed(windowId, animation: .fadeOut())
 ```
 
-**平台绑定:**
+**macOS 平台绑定**
 ```swift
-// iOS: 在 SceneDelegate 中绑定场景信息
-Store<WindowSceneState>.shared(on: sceneId).apply(action: .bindWith(
-    WindowSceneInfo(windowScene: windowScene, sceneSession: session)
-))
-
 // macOS: 在 AppDelegate 中绑定父窗口
 Store<WindowSceneState>.shared(on: sceneId).apply(action: .bindWith(
     WindowSceneInfo(parentWindow: mainWindow)
